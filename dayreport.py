@@ -11,7 +11,9 @@ What it does (same output as main.prg v03, without Excel):
        - resets sheet "Day N" from Template!A1:T150, writes the MSM block at L1 and the
          MCM block at T1 exactly as v03 did,
        - appends the ISM item lines to dailysales.dbf (optional).
-  3. Logs everything; exits non-zero on any error. Never shows a dialog.
+  3. A past business day with no Passport files at all (store closed, e.g. Thanksgiving) still
+     gets its "Day N" sheet from the Template, with zero sales (blank_day_from_template).
+  4. Logs everything; exits non-zero on any error. Never shows a dialog.
 
 Only the "Day N" sheet XML is rewritten. Every other part of the .xlsm (all other sheets
 including the DEQ tank reconciliation sheets, VBA project, ActiveX button, comments,
@@ -336,10 +338,16 @@ def build_day_sheet(day_xml, tmpl_xml, msm_rows, mcm_rows, extra=None):
                 cells[(r, col)] = etree.Element(N + "c", r=n2col(col) + str(r), s=style)
 
     # 3b. optional extra cell values (not used by the nightly run)
-    for ref, value in (extra or {}).items():
+    for ref, value in (extra or {}).items():       # value None = clear the cell, keep its style
         col, r = split_ref(ref)
         old = cells.get((r, col))
-        cells[(r, col)] = make_cell(ref, value, old.get("s") if old is not None else None)
+        style = old.get("s") if old is not None else None
+        if value is None:
+            cells.pop((r, col), None)
+            if style:
+                cells[(r, col)] = etree.Element(N + "c", r=ref, s=style)
+        else:
+            cells[(r, col)] = make_cell(ref, value, style)
 
     # rebuild sheetData
     for row in sd.findall(N + "row"):
@@ -1429,6 +1437,229 @@ def process_date(cfg, d, files, args):
     return info
 
 
+# --------------------------------------------------------------------------- blank day (no sales)
+# A business day with no Passport files (store closed, e.g. Thanksgiving) still gets a clean
+# Day sheet: Template!A1:T150 pasted exactly like a normal fill, but with empty MSM/MCM blocks,
+# and Q2 stamped with the date so A2 reads "Business date: mmddyy". L1 stays blank, so if the
+# Passport files do turn up later, the normal fill replaces the blank sheet.
+BLANK_MAX_DAYS_DEFAULT = 3
+
+
+def _same_value(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-9
+    return a == b
+
+
+def day_sheet_kind(path, day_name, template_path=None):
+    """'empty' (no content), 'blank' (only Template content, plus a zero-sales MSM/MCM block and the
+    date stamp, with L1 not 'mscode') or 'data'.
+    Anything typed or filled that is not in the Template counts as 'data' (never overwritten).
+    Template content comes from the workbook's own 'Template' sheet (template_path is a fallback)."""
+    with zipfile.ZipFile(path) as z:
+        sp, sst = sheet_paths(z), shared_strings(z)
+        if day_name not in sp:
+            raise DayReportError("%s: sheet %r missing" % (path, day_name))
+        cells = _sheet_cells(z, sp[day_name], sst)
+        tmpl = _sheet_cells(z, sp["Template"], sst) if "Template" in sp else None
+    if tmpl is None and template_path and os.path.exists(template_path):
+        tmpl = _read_sheets(template_path, ("Template",)).get("Template")
+    tmpl = tmpl or {}
+    content = {k: v for k, v in cells.items()
+               if v[0] == "F" or (v[1] is not None and not (isinstance(v[1], str) and v[1] == ""))}
+    if not content:
+        return "empty"
+    if content.get((1, 12), ("V", None))[1] == "mscode":
+        return "data"
+    for (r, col), (kind, v) in content.items():
+        if (r, col) == (2, 17) and kind == "V" and isinstance(v, (str, int, float)) \
+                and re.fullmatch(r"\d{5,6}", str(num(v) if not isinstance(v, str) else v)):
+            continue                                # our date stamp
+        if kind == "V" and _program_cell(r, col):
+            # zero-sales MSM/MCM block placed by place_blank_day: codes/names/dates as text, numbers 0
+            if isinstance(v, str) or (isinstance(v, (int, float)) and v == 0):
+                continue
+            return "data"
+        t = tmpl.get((r, col))
+        if t is None:
+            return "data"
+        if kind == "F":
+            if t[0] != "F":
+                return "data"
+        elif t[0] != "V" or not _same_value(v, t[1]):
+            return "data"
+    return "blank"
+
+
+def _filled_day_blocks(path, day_name):
+    """(msm_rows, mcm_rows) as they sit in a filled Day sheet, or None if it is not filled."""
+    with zipfile.ZipFile(path) as z:
+        sp, sst = sheet_paths(z), shared_strings(z)
+        if day_name not in sp:
+            return None
+        cells = _sheet_cells(z, sp[day_name], sst)
+    g = lambda r, c: cells.get((r, c), ("V", None))[1]
+    if g(1, 12) != "mscode":
+        return None
+    msm, r = [], 2
+    while g(r, 17) not in (None, "") and r <= 400:
+        msm.append([g(r, c) for c in range(12, 18)])
+        r += 1
+    mcm = [[g(r, c) for c in range(20, 33)] for r in range(2, 34) if g(r, 20) not in (None, "")]
+    return msm, mcm
+
+
+def zero_sales_blocks(cfg, d):
+    """MSM/MCM rows for a day with no sales: the codes, tenders and department names of the
+    nearest filled day (this month's workbook, else last month's), every amount and count 0.
+    Keeps the Day sheet's VLOOKUPs (departments 1-32 etc.) at 0 instead of #N/A, so the
+    Summary and Accounting totals still add up. Returns (msm, mcm, source) ."""
+    mmddyy = d.strftime("%m%d%y")
+    first = d.replace(day=1)
+    prev = first - dt.timedelta(days=1)
+    order = []
+    cur = os.path.join(cfg["day_report_dir"], "day report %s %d.xlsm" % (MONTHS[d.month - 1], d.year))
+    for k in range(1, 32):
+        for n in (d.day - k, d.day + k):
+            if 1 <= n <= 31:
+                order.append((cur, n))
+    pp = os.path.join(cfg["day_report_dir"], "day report %s %d.xlsm" % (MONTHS[prev.month - 1], prev.year))
+    order += [(pp, n) for n in range(31, 0, -1)]
+    for path, n in order:
+        if not os.path.exists(path):
+            continue
+        try:
+            got = _filled_day_blocks(path, "Day %d" % n)
+        except Exception:
+            got = None
+        if got and got[1]:
+            msm = [[r[0] if r[0] is not None else "", r[1] if r[1] is not None else "",
+                    r[2] if r[2] is not None else "", 0, 0, mmddyy] for r in got[0]]
+            mcm = [[str(num(r[0])) if isinstance(r[0], (int, float)) else (r[0] or ""), r[1] or ""]
+                   + [0] * 11 + [mmddyy] for r in got[1]]
+            return msm, mcm, "%s Day %d" % (os.path.basename(path), n)
+    mcm = [[str(i), "NOT USED"] + [0] * 11 + [mmddyy] for i in range(1, 33)]
+    return [], mcm, None
+
+
+def place_blank_day(cfg, d, dry_run=False, why="no Passport files"):
+    """Copy the Template onto Day N for a day without sales data. Returns 'placed', 'already',
+    'refused' or 'dry-run'. Raises DayReportError if the workbook is locked."""
+    day_name = "Day %d" % d.day
+    mmddyy = d.strftime("%m%d%y")
+    label = "%s (%s)" % (day_name, d.strftime("%m/%d/%y"))
+    wbname = "day report %s %d.xlsm" % (MONTHS[d.month - 1], d.year)
+    wbpath = os.path.join(cfg["day_report_dir"], wbname)
+    if not os.path.exists(wbpath):
+        if dry_run:
+            log.info("[dry-run] %s: %s - would create %s from template and copy the template day sheet",
+                     label, why, wbname)
+            return "dry-run"
+        shutil.copy2(cfg["template"], wbpath)
+        log.info("created new month workbook %s from %s", wbpath, cfg["template"])
+    kind = day_sheet_kind(wbpath, day_name, cfg.get("template"))
+    if kind == "data":
+        log.warning("%s: %s: %s but the sheet already holds data - left alone (no blank template copied)",
+                    wbname, label, why)
+        return "refused"
+    if kind == "blank":
+        _, q2 = day_state(wbpath, day_name)
+        if q2 == mmddyy:
+            log.info("%s: %s already has the blank template sheet - nothing to do", wbname, label)
+            return "already"
+    if dry_run:
+        log.info("[dry-run] %s: %s: %s - would copy the template day sheet", wbname, label, why)
+        return "dry-run"
+    bdir = os.path.join(cfg["day_report_dir"], "backups")
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(wbpath, os.path.join(bdir, "%s.%s.bak" % (wbname, dt.datetime.now().strftime("%Y%m%d-%H%M%S"))))
+    msm, mcm, src = zero_sales_blocks(cfg, d)
+    if src is None:
+        log.warning("%s: %s: no filled day found to copy department/tender codes from - "
+                    "some Day sheet lookups may show #N/A", wbname, label)
+    # L1 stays empty (not 'mscode'): marks the sheet as not filled from Passport, so real files
+    # arriving later fill it normally instead of being treated as a collision.
+    tmp = write_workbook(wbpath, None, days={day_name: (msm, mcm, {"L1": None, "Q2": mmddyy})})
+    try:
+        os.replace(tmp, wbpath)
+    except PermissionError:
+        os.unlink(tmp)
+        raise DayReportError("%s is locked (open in Excel on some PC?) - blank %s not placed; close it and rerun"
+                             % (wbpath, day_name))
+    log.info("%s: %s: %s - template day sheet copied", wbname, label, why)
+    return "placed"
+
+
+def missing_dates(last_known, done, today):
+    """Dates with no data: holes since last_known (ISO str or None) between the dates in done,
+    plus everything after the newest date up to yesterday (05:30 run: yesterday is expected)."""
+    known = [dt.date.fromisoformat(last_known)] if last_known else []
+    seq = sorted(set(known) | set(done))
+    gaps = []
+    for a, b in zip(seq, seq[1:]):
+        x = a + dt.timedelta(days=1)
+        while x < b:
+            gaps.append(x)
+            x += dt.timedelta(days=1)
+    newest = seq[-1] if seq else None
+    expected = today - dt.timedelta(days=1)
+    if newest and newest < expected:
+        x = newest + dt.timedelta(days=1)
+        while x <= expected:
+            gaps.append(x)
+            x += dt.timedelta(days=1)
+    return gaps
+
+
+def blank_day_candidates(cfg, gaps, today):
+    """Gap dates that count as 'no sales' days: past, in this or last month, part of a run of at
+    most blank_day_max_days consecutive missing days (a longer hole means a POS/export problem,
+    not a closed store), and no Passport files were ever processed for them."""
+    maxrun = cfg.getint("blank_day_max_days", BLANK_MAX_DAYS_DEFAULT)
+    first_ok = (today.replace(day=1) - dt.timedelta(days=1)).replace(day=1)
+    gaps = sorted(set(gaps))
+    runs, cur = [], []
+    for g in gaps:
+        if cur and g != cur[-1] + dt.timedelta(days=1):
+            runs.append(cur)
+            cur = []
+        cur.append(g)
+    if cur:
+        runs.append(cur)
+    out = []
+    for run in runs:
+        if len(run) > maxrun:
+            log.info("no Passport files for %d days in a row (%s to %s) - more than blank_day_max_days=%d, "
+                     "so no blank template sheets placed (looks like a POS problem, not a closed store)",
+                     len(run), run[0], run[-1], maxrun)
+            continue
+        for g in run:
+            if g >= today or g < first_ok:
+                continue
+            if os.path.isdir(os.path.join(cfg["archive_dir"], "processed", g.isoformat())):
+                log.info("%s: Passport files were processed for this date before - no blank sheet", g)
+                continue
+            out.append(g)
+    return out
+
+
+def blank_days(cfg, dates, dry_run=False, why="no Passport files"):
+    """Place blank template sheets. Returns (placed_or_already_dates, failures)."""
+    ok, failures = [], []
+    for d in sorted(dates):
+        try:
+            r = place_blank_day(cfg, d, dry_run, why)
+            if r in ("placed", "already"):
+                ok.append(d)
+        except DayReportError as e:
+            failures.append("%s %s" % (d.strftime("%m/%d"), str(e)[:60]))
+            log.error("%s FAILED: %s", d, e)
+        except Exception as e:
+            failures.append("%s blank day %s" % (d.strftime("%m/%d"), type(e).__name__))
+            log.exception("%s blank day FAILED: %s", d, e)
+    return ok, failures
+
+
 # --------------------------------------------------------------------------- sheet readers
 def _typed(c, sst):
     t = c.get("t")
@@ -1755,7 +1986,19 @@ def main(argv=None):
     ap.add_argument("--grab-tanks", action="store_true",
                     help="only save tonight's tank readings from the store Pi (or gastanks.watch) to tank_csv_dir")
     ap.add_argument("--test-sms", metavar="NUMBER", help="send one test text to NUMBER (E.164, e.g. +17575551234)")
+    ap.add_argument("--blank-day", metavar="YYYY-MM-DD", action="append",
+                    help="only copy the template onto that date's Day sheet (a day with no sales, e.g. a holiday). "
+                         "Repeat or comma-separate for several dates. Never touches a sheet that holds data.")
     args = ap.parse_args(argv)
+    blank_req = []
+    for item in args.blank_day or []:
+        for x in item.split(","):
+            if x.strip():
+                try:
+                    blank_req.append(dt.date.fromisoformat(x.strip()))
+                except ValueError:
+                    print("--blank-day: not a date (YYYY-MM-DD): %s" % x, file=sys.stderr)
+                    return 2
     if args.setup_twilio:
         return setup_twilio()
 
@@ -1800,8 +2043,11 @@ def main(argv=None):
         log.warning("removing stale lock %s (%.1f h old)", lock, age)
         os.remove(lock)
         return main(argv)
+    if blank_req:
+        return run_blank_day_mode(cfg, blank_req, args, lock)
     rc = 0
     results, collisions, failures, pos_down = [], [], [], False
+    by_date, blanked = {}, []
     if not args.dry_run:
         update_state(statep, last_start=dt.datetime.now().isoformat(timespec="seconds"))
     try:
@@ -1832,6 +2078,18 @@ def main(argv=None):
                 rc = 1
                 failures.append("%s %s" % (d.strftime("%m/%d"), type(e).__name__))
                 log.exception("%s FAILED: %s", d, e)
+        # Days with no Passport files at all (store closed): copy the template onto the Day sheet.
+        # Only when the POS outbox was actually read this run, so "no files" really means none.
+        if cfg.getboolean("blank_day_from_template", True) and not args.no_fetch and not pos_down:
+            today = dt.date.today()
+            done = {r["date"] for r in results} | set(collisions) | set(by_date)
+            gaps = missing_dates(load_state(statep).get("last_data_date"), done, today)
+            cand = blank_day_candidates(cfg, gaps, today)
+            if cand:
+                blanked, bfail = blank_days(cfg, cand, args.dry_run)
+                if bfail:
+                    rc = 1
+                    failures.extend(bfail)
     except Exception as e:
         rc = 1
         failures.append(str(e)[:80])
@@ -1874,7 +2132,8 @@ def main(argv=None):
             failures.append("PDF print failed: %d file(s)" % len(pfail))
     if not args.dry_run:
         try:
-            send_run_alerts(alerter, cfg, statep, rc, results, collisions, failures, pos_down, by_date_ok=True)
+            send_run_alerts(alerter, cfg, statep, rc, results, collisions, failures, pos_down, by_date_ok=True,
+                            blanked=blanked, pending=sorted(by_date))
         except Exception as e:                      # alerting must never change the run result
             log.warning("alerting failed: %s", e)
         update_state(statep, last_end=dt.datetime.now().isoformat(timespec="seconds"), last_exit=rc)
@@ -1882,7 +2141,10 @@ def main(argv=None):
     return rc
 
 
-def send_run_alerts(al, cfg, statep, rc, results, collisions, failures, pos_down, by_date_ok=True):
+def send_run_alerts(al, cfg, statep, rc, results, collisions, failures, pos_down, by_date_ok=True,
+                    blanked=(), pending=()):
+    """blanked: dates that got a blank template sheet (no sales). pending: dates whose Passport files
+    are in the inbox but failed (e.g. workbook locked) - those are errors, not missing days."""
     st = load_state(statep)
     today = al.now.date()
     if pos_down:
@@ -1897,37 +2159,84 @@ def send_run_alerts(al, cfg, statep, rc, results, collisions, failures, pos_down
         al.alert("error", "run failed: %s. See log on %s." % ("; ".join(failures)[:70], al.site),
                  key="error|" + today.isoformat())
     # missing days: gap since last known date, or nothing new by yesterday
-    done = sorted({r["date"] for r in results} | set(collisions))
+    data_done = {r["date"] for r in results} | set(collisions)
+    blanked = sorted(set(blanked))
     last_known = st.get("last_data_date")
-    known = [dt.date.fromisoformat(last_known)] if last_known else []
-    seq = sorted(set(known + done))
-    gaps = []
-    for a, b in zip(seq, seq[1:]):
-        x = a + dt.timedelta(days=1)
-        while x < b:
-            gaps.append(x)
-            x += dt.timedelta(days=1)
-    newest = seq[-1] if seq else None
+    gaps = [g for g in missing_dates(last_known, data_done | set(pending), today)
+            if g not in set(blanked)]
     expected = today - dt.timedelta(days=1)     # 05:30 run: last night's report has EndDate = yesterday
-    if newest and newest < expected:
-        x = newest + dt.timedelta(days=1)
-        while x <= expected:
-            gaps.append(x)
-            x += dt.timedelta(days=1)
-    if not results and not collisions and not pos_down:
+    if blanked:
+        al.alert("missing_day", "no Passport files for %s - blank template sheet placed (no sales?). See log on %s." %
+                 (",".join(g.strftime("%m/%d") for g in blanked[:8]), al.site),
+                 key="missing_day|blank|" + ",".join(map(str, blanked)))
+    have_expected = bool(last_known) and dt.date.fromisoformat(last_known) >= expected
+    if not results and not collisions and not pos_down and not pending and not blanked and not have_expected:
         al.alert("missing_day", "no Passport files found for %s. See log on %s." % (expected.strftime("%m/%d"), al.site),
                  key="missing_day|none|" + today.isoformat())
     elif gaps:
         al.alert("missing_day", "no data for %s. See log on %s." % (",".join(g.strftime("%m/%d") for g in gaps[:8]), al.site),
                  key="missing_day|" + ",".join(map(str, gaps)))
+    seq = sorted(data_done | set(blanked))
+    newest = seq[-1] if seq else None
     if newest and (not last_known or newest.isoformat() > last_known):
         update_state(statep, last_data_date=newest.isoformat())
-    if rc == 0 and results:
+    if rc == 0 and (results or blanked):
         filled = [r for r in results if r["status"] == "filled"]
-        if filled:
-            txt = "OK. " + " ".join("%s %.0fgal $%.0f" % (r["date"].strftime("%m/%d"), r["gallons"], r["sales"])
-                                    for r in filled[-3:])
-            al.alert("success", txt, key="success|" + ",".join(str(r["date"]) for r in filled))
+        parts = ["%s %.0fgal $%.0f" % (r["date"].strftime("%m/%d"), r["gallons"], r["sales"]) for r in filled[-3:]]
+        parts += ["%s no sales" % g.strftime("%m/%d") for g in blanked[-3:]]
+        if parts:
+            al.alert("success", "OK. " + " ".join(parts),
+                     key="success|" + ",".join(str(x) for x in [r["date"] for r in filled] + blanked))
+
+
+def run_blank_day_mode(cfg, dates, args, lock):
+    """--blank-day: copy the template onto the given dates' Day sheets, nothing else."""
+    rc = 0
+    try:
+        log.info("==== dayreport --blank-day %s (dry_run=%s)", ",".join(map(str, dates)), args.dry_run)
+        try:
+            inbox_dates = set(collect(cfg["local_inbox"])[0])
+        except OSError:
+            inbox_dates = set()
+        ok = []
+        for d in sorted(set(dates)):
+            if d >= dt.date.today():
+                log.error("%s: --blank-day is only for past days - skipped", d)
+                rc = 1
+                continue
+            if d in inbox_dates:
+                log.error("%s: Passport files for this date are waiting in %s - run a normal day report "
+                          "instead; no blank sheet", d, cfg["local_inbox"])
+                rc = 1
+                continue
+            if os.path.isdir(os.path.join(cfg["archive_dir"], "processed", d.isoformat())):
+                log.error("%s: Passport files were already processed for this date (%s) - no blank sheet",
+                          d, os.path.join(cfg["archive_dir"], "processed", d.isoformat()))
+                rc = 1
+                continue
+            try:
+                r = place_blank_day(cfg, d, args.dry_run, why="no sales (--blank-day)")
+            except DayReportError as e:
+                log.error("%s FAILED: %s", d, e)
+                rc = 1
+                continue
+            if r == "refused":
+                rc = 1
+            elif r in ("placed", "already"):
+                ok.append(d)
+        if ok and not args.dry_run:
+            sp = state_path_for(cfg)
+            last = load_state(sp).get("last_data_date")
+            newest = max(ok)
+            if last and newest.isoformat() > last and newest == dt.date.fromisoformat(last) + dt.timedelta(days=1):
+                update_state(sp, last_data_date=newest.isoformat())
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+    log.info("==== dayreport --blank-day end, exit code %d", rc)
+    return rc
 
 
 if __name__ == "__main__":

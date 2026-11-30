@@ -59,6 +59,26 @@ IF SOMETHING LOOKS WRONG
     re-sent a file), put its MSM and MCM files back into
     C:\shell save\passport\booutbox  and run, in a Command Prompt:
         C:\DayReport\run_dayreport.bat --no-fetch --force
+  * DAYS WITH NO SALES (store closed, e.g. Thanksgiving). If the 5:30 AM run reads the POS outbox
+    and there are no Passport files for a past day, it still gives that day its Day sheet: the
+    Template is copied onto "Day N" just like a normal fill, with every sales amount and count 0
+    (department and tender codes copied from the nearest filled day so the Summary totals still
+    add up) and the date in Q2 ("Business date: 112626"). The log says, for example:
+        Day 26 (11/26/26): no Passport files - template day sheet copied
+    and a missing_day text says "blank template sheet placed". Rules:
+      - only when the POS outbox was actually reached this run (not when it is unreachable, not
+        with --no-fetch), only for past days in this month or last month, never for a date whose
+        Passport files were processed before;
+      - only for at most blank_day_max_days (3) missing days in a row; a longer hole is treated as
+        a POS problem and just alerted;
+      - never touches a Day sheet that holds anything other than the template (typed numbers etc.);
+      - if the workbook is open in Excel, it is an error like any other write; close it and rerun.
+    If the Passport files for that day turn up later, the normal run fills the sheet over the blank.
+    Note: a zero day counts in the month's AVERAGE formulas (Summary average daily gallons).
+    Turn it off with  blank_day_from_template = no  in dayreport.ini.
+    To place a blank sheet by hand (for example for a holiday before this feature existed):
+        C:\DayReport\run_dayreport.bat --blank-day 2026-11-26
+    (several dates: --blank-day 2026-11-26,2026-12-25). Add --dry-run to only see what it would do.
   * Before every change, a backup of the workbook goes into  C:\Users\Mark\Documents\AEI Data\day_reports\backups
   * A new month's workbook is created from  C:\Users\Mark\Documents\AEI Data\day_reports\day report template.xlsm
     the first time a file for that month arrives. An existing month file is never replaced.
@@ -98,6 +118,7 @@ TEXT MESSAGE (SMS) ALERTS - Twilio
     pos_unreachable  POS 192.168.87.11 could not be reached (exit code 3)
     collision        a Day sheet already holds different data for that date (not overwritten)
     missing_day      a date is missing from the sequence, or no Passport files were found
+                     (says "blank template sheet placed" when a no-sales Day sheet was made)
     already_running  another run was still active (exit code 4)
     success          optional daily "all good" text with gallons and sales
     missed_run       sent by the WATCHDOG task when this morning's run did not finish OK

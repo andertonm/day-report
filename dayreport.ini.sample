@@ -42,6 +42,15 @@ tank_csv_dir = C:\AEI Data\day_reports\tank_snapshots
 ; Fail (exit code 6) if the website fallback's newest reading is older than this many minutes (0 = off)
 ; tank_max_age_minutes    = 180
 
+; Days with no sales (store closed, e.g. Thanksgiving): when the 5:30 AM run reads the POS outbox
+; and there are no Passport files for a past day, copy the template onto that day's "Day N" sheet
+; anyway (all sales 0, date in Q2) and log/text it as a missing day. Never touches a Day sheet that
+; already holds data. If the files show up later, the normal fill replaces the blank sheet.
+; Backfill by hand:  run_dayreport.bat --blank-day 2026-11-26
+blank_day_from_template = yes
+; More than this many missing days in a row looks like a POS problem, not a closed store -> no blank sheets
+blank_day_max_days = 3
+
 ; Optional: where run status + SMS de-dup memory is kept (default: next to the log file)
 ; state_file = C:\Users\Mark\Documents\AEI Data\day_reports\logs\dayreport_state.json
 
