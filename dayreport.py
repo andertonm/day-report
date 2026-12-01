@@ -1885,6 +1885,74 @@ def send_sms(to, body):
         return False
 
 
+# --------------------------------------------------------------------------- ntfy push notifications
+# https://ntfy.sh: a plain HTTP POST to <server>/<topic> shows up as a push on every phone that
+# subscribed to the topic. No account, no registration, standard library only. The topic name
+# is the only "key": use a long random one (see README) and share it only with people who should
+# get the alerts.
+NTFY_DEFAULT_SERVER = "https://ntfy.sh"
+# ntfy priority: 5 urgent, 4 high, 3 default, 2 low, 1 min
+NTFY_PRIORITY = {"error": 4, "pos_unreachable": 4, "missed_run": 4, "collision": 4,
+                 "missing_day": 3, "success": 3, "already_running": 3}
+NTFY_TAGS = {"error": "rotating_light", "pos_unreachable": "warning,electric_plug",
+             "missed_run": "warning,alarm_clock", "collision": "warning",
+             "missing_day": "calendar", "success": "white_check_mark", "already_running": "hourglass"}
+_ntfy_topic_ok = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def send_ntfy(server, topic, title, body, priority=3, tags="", timeout=15):
+    """POST one notification to ntfy. Returns (ok, detail). Never raises. Uses only urllib."""
+    import urllib.request, urllib.error
+    url = "%s/%s" % ((server or NTFY_DEFAULT_SERVER).rstrip("/"), topic)
+    # HTTP headers are latin-1 on the wire: keep the title plain ASCII, body goes as UTF-8.
+    title = (title or "Day Report").encode("ascii", "replace").decode("ascii").replace("\n", " ")[:120]
+    headers = {"Title": title, "Priority": str(int(priority)), "User-Agent": "dayreport/1.0",
+               "Content-Type": "text/plain; charset=utf-8"}
+    if tags:
+        headers["Tags"] = tags
+    try:
+        req = urllib.request.Request(url, data=(body or "").encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code = r.getcode()
+        return (200 <= code < 300), "HTTP %s" % code
+    except urllib.error.HTTPError as e:
+        return False, "HTTP %s %s" % (e.code, e.reason)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+
+
+def load_ntfy(cp):
+    """[ntfy] section -> {'server','topic','types','urgent'} or None when off / not set up.
+    alerts = all alert types by default (including success); list some to limit it."""
+    if not cp.has_section("ntfy"):
+        return None
+    c = cp["ntfy"]
+    topic = c.get("topic", "").strip()
+    if not c.getboolean("enabled", True):
+        return None
+    if not topic:
+        log.warning("[ntfy] section has no topic - ntfy alerts are off")
+        return None
+    if not _ntfy_topic_ok.match(topic):
+        log.warning("[ntfy] topic %r has characters other than letters, digits, - and _ - ntfy alerts are off", topic)
+        return None
+    raw = c.get("alerts", "").strip()
+    types = {t.strip() for t in raw.split(",") if t.strip()} if raw else set(ALERT_TYPES)
+    bad = types - set(ALERT_TYPES)
+    if bad:
+        log.warning("[ntfy] unknown alert types %s ignored", ",".join(sorted(bad)))
+    urgent = {t.strip() for t in c.get("urgent_alerts", "").split(",") if t.strip()}
+    return {"server": c.get("server", "").strip() or NTFY_DEFAULT_SERVER, "topic": topic,
+            "types": types & set(ALERT_TYPES), "urgent": urgent & set(ALERT_TYPES)}
+
+
+def ntfy_message(kind, text, now, site, urgent=()):
+    """(title, body, priority, tags) for one alert. Title starts with 'Day Report' like the old texts."""
+    title = "Day Report %s %s" % (kind.upper().replace("_", " "), now.strftime("%m/%d"))
+    pri = 5 if kind in urgent else NTFY_PRIORITY.get(kind, 3)
+    return title, text, pri, "dayreport," + NTFY_TAGS.get(kind, "bell")
+
+
 def load_recipients(cp):
     """[recipient.NAME] sections: number = +1..., alerts = error, collision, ..."""
     out = []
@@ -1932,7 +2000,9 @@ def save_state(path, st):
 
 
 class Alerter:
-    """Routes alerts to recipients by type, with quiet hours (held, sent later) and de-dup."""
+    """Routes alerts to SMS recipients and/or the ntfy topic by type, with quiet hours (held, sent
+    later) and de-dup. Either channel can be left unconfigured; Twilio is only touched when a
+    [recipient.*] section exists."""
 
     def __init__(self, cp, state_path, now=None):
         a = cp["alerts"] if cp.has_section("alerts") else {}
@@ -1942,33 +2012,57 @@ class Alerter:
         self.dedup_h = float(a.get("dedup_hours", "12") or 0)
         self.site = a.get("site_name", "SDS Office PC")
         self.recipients = load_recipients(cp) if self.enabled else []
+        self.ntfy = load_ntfy(cp) if self.enabled else None
         self.state_path = state_path
         self.now = now or dt.datetime.now()
+
+    def _targets(self, kind):
+        """[{'channel','name','id'}] that want this alert type."""
+        out = [{"channel": "sms", "name": r["name"], "id": r["number"], "number": r["number"]}
+               for r in self.recipients if kind in r["types"]]
+        if self.ntfy and kind in self.ntfy["types"]:
+            out.append({"channel": "ntfy", "name": "ntfy:%s" % self.ntfy["topic"], "id": "ntfy"})
+        return out
+
+    def _deliver(self, t, item):
+        if t["channel"] == "ntfy":
+            ok, detail = send_ntfy(self.ntfy["server"], self.ntfy["topic"], item["title"], item["text"],
+                                   item["priority"], item["tags"])
+            if ok:
+                log.info("ntfy sent to %s (%s, priority %s): %s - %s", self.ntfy["topic"], detail,
+                         item["priority"], item["title"], item["text"])
+            else:
+                log.warning("ntfy to %s failed: %s", self.ntfy["topic"], detail)
+            return ok
+        return send_sms(t["number"], item["body"])
 
     def alert(self, kind, text, key=None):
         """kind in ALERT_TYPES; text after 'Day Report KIND mm/dd: '. Never raises."""
         try:
             body = ("Day Report %s %s: %s" % (kind.upper().replace("_", " "), self.now.strftime("%m/%d"), text))[:160]
-            targets = [r for r in self.recipients if kind in r["types"]]
+            targets = self._targets(kind)
             if not targets:
                 log.info("alert %s (no recipients): %s", kind, body)
                 return 0
+            title, ntext, pri, tags = ntfy_message(kind, text, self.now, self.site,
+                                                   self.ntfy["urgent"] if self.ntfy else ())
+            item = {"body": body, "title": title, "text": ntext, "priority": pri, "tags": tags}
             st = load_state(self.state_path)
             sent = st.setdefault("sms_sent", {})
             pend = st.setdefault("sms_pending", [])
             n = 0
-            for r in targets:
-                dk = "%s|%s|%s" % (kind, key or text, r["number"])
+            for t in targets:
+                dk = "%s|%s|%s" % (kind, key or text, t["id"])
                 last = sent.get(dk)
                 if last and self.dedup_h and (self.now - dt.datetime.fromisoformat(last)).total_seconds() < self.dedup_h * 3600:
-                    log.info("alert %s to %s suppressed (sent %s, dedup %sh)", kind, r["name"], last, self.dedup_h)
+                    log.info("alert %s to %s suppressed (sent %s, dedup %sh)", kind, t["name"], last, self.dedup_h)
                     continue
                 if kind in self.quiet_types and in_quiet_hours(self.quiet, self.now):
                     if not any(p["dk"] == dk for p in pend):
-                        pend.append({"dk": dk, "to": r["number"], "body": body})
-                    log.info("alert %s to %s held for quiet hours (%s)", kind, r["name"], self.quiet)
+                        pend.append(dict(item, dk=dk, to=t["id"], channel=t["channel"]))
+                    log.info("alert %s to %s held for quiet hours (%s)", kind, t["name"], self.quiet)
                     continue
-                if send_sms(r["number"], body):
+                if self._deliver(t, item):
                     sent[dk] = self.now.isoformat()
                     n += 1
             save_state(self.state_path, st)
@@ -1985,7 +2079,15 @@ class Alerter:
             pend = st.get("sms_pending", [])
             keep, n = [], 0
             for p in pend:
-                if send_sms(p["to"], p["body"]):
+                ch = p.get("channel", "sms")                # held SMS from older versions have no channel
+                if ch == "ntfy":
+                    if not self.ntfy:
+                        continue                            # ntfy turned off since: drop it
+                    t = {"channel": "ntfy"}
+                else:
+                    t = {"channel": "sms", "number": p["to"]}
+                ok = self._deliver(t, p)
+                if ok:
                     st.setdefault("sms_sent", {})[p["dk"]] = self.now.isoformat()
                     n += 1
                 else:
@@ -2111,6 +2213,29 @@ def print_pdfs(cfg, args, runner=None, today=None):
     return printed, failed
 
 
+def test_ntfy(cp):
+    """--test-ntfy: one push to the configured topic. 0 = ntfy accepted it, 1 = failed, 2 = not set up."""
+    nt = load_ntfy(cp)
+    if not nt:
+        print("ntfy is not set up: add a [ntfy] section with  topic = ...  to dayreport.ini "
+              "(lines must start at the left edge, no spaces).", file=sys.stderr)
+        log.error("--test-ntfy: no usable [ntfy] section in dayreport.ini")
+        return 2
+    site = cp["alerts"].get("site_name", "SDS Office PC") if cp.has_section("alerts") else "SDS Office PC"
+    ok, detail = send_ntfy(nt["server"], nt["topic"], "Day Report TEST",
+                           "This is a test from %s at %s. If you can read this on your phone, ntfy alerts work."
+                           % (site, dt.datetime.now().strftime("%m/%d %I:%M %p")),
+                           priority=3, tags="dayreport,test_tube")
+    if ok:
+        msg = "ntfy test sent to %s/%s (%s). Check your phone." % (nt["server"], nt["topic"], detail)
+        log.info(msg)
+        print(msg)
+        return 0
+    log.error("ntfy test to %s/%s FAILED: %s", nt["server"], nt["topic"], detail)
+    print("ntfy test FAILED: %s" % detail, file=sys.stderr)
+    return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Fill the monthly Day Report workbook from Passport XML.")
     ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "dayreport.ini"))
@@ -2122,6 +2247,8 @@ def main(argv=None):
     ap.add_argument("--grab-tanks", action="store_true",
                     help="only save tonight's tank readings from the store Pi (or gastanks.watch) to tank_csv_dir")
     ap.add_argument("--test-sms", metavar="NUMBER", help="send one test text to NUMBER (E.164, e.g. +17575551234)")
+    ap.add_argument("--test-ntfy", action="store_true",
+                    help="send one test push to the [ntfy] topic in dayreport.ini and say whether it worked")
     ap.add_argument("--blank-day", metavar="YYYY-MM-DD", action="append",
                     help="only copy the template onto that date's Day sheet (a day with no sales, e.g. a holiday). "
                          "Repeat or comma-separate for several dates. Never touches a sheet that holds data.")
@@ -2150,6 +2277,8 @@ def main(argv=None):
         h.setFormatter(fmt)
         log.addHandler(h)
     log.setLevel(logging.INFO)
+    if args.test_ntfy:
+        return test_ntfy(cp)
     if args.test_sms:
         ok = send_sms(args.test_sms, "Day Report test message from %s. Alerts are working." %
                       (cp["alerts"].get("site_name", "SDS Office PC") if cp.has_section("alerts") else "SDS Office PC"))
@@ -2157,7 +2286,15 @@ def main(argv=None):
     if args.watchdog:
         return run_watchdog(cp, cfg)
     if args.grab_tanks:
-        return grab_tanks(cfg)
+        rc = grab_tanks(cfg)
+        if rc != 0:                 # the 11:55 PM grab is its own scheduled task: say so when it fails
+            try:
+                al = Alerter(cp, state_path_for(cfg))
+                al.alert("error", "tank readings were not saved tonight (exit %d). Check the store Pi. See log on %s."
+                         % (rc, al.site), key="tankgrab|" + dt.date.today().isoformat())
+            except Exception as e:
+                log.warning("alerting failed: %s", e)
+        return rc
     statep = state_path_for(cfg)
     alerter = Alerter(cp, statep)
     alerter.flush_pending()

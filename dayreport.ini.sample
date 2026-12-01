@@ -69,7 +69,24 @@ quiet_hours_apply_to = success, missing_day
 ; Alert types: error, pos_unreachable, collision, missing_day, already_running, success, missed_run
 ;   missed_run = sent by the separate watchdog task when today's run did not finish OK.
 
-; ---- Recipients: NONE yet (decided after the stakeholder questionnaire) -> no texts are sent.
+; ---- Push notifications with ntfy (https://ntfy.sh) - free, no account, no registration. ----
+; Every alert (same types, quiet hours and de-dup as the texts below) is also posted to this topic.
+; Phones that subscribed to the topic in the ntfy app get a push. Keep the topic name long and
+; random and share it only with people who should get the alerts.
+; IMPORTANT: every line of every section must start at the left edge (no leading spaces).
+; Test it:  run_dayreport.bat --test-ntfy
+[ntfy]
+enabled = yes
+server  = https://ntfy.sh
+topic   = dayreport_alerts_CHANGE_ME
+; Which alert types to push. Leave out (or blank) = all of them, including success.
+; alerts  = error, pos_unreachable, collision, missing_day, already_running, success, missed_run
+; Push these at the highest priority (5, can ring through Do Not Disturb). Default: none.
+; Priorities otherwise: error, pos_unreachable, missed_run, collision = high; the rest = default.
+; urgent_alerts = missed_run
+
+; ---- Text messages (Twilio) are OPTIONAL: no [recipient.*] section = no texts and no Twilio setup. ----
+; Recipients: NONE yet (decided after the stakeholder questionnaire) -> no texts are sent.
 ; Add one section per person, e.g.:
 ; [recipient.mark]
 ; name    = Mark

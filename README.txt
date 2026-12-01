@@ -116,7 +116,31 @@ ONE-TIME SETUP ON "SDS Office PC" (Mark)
   If you ever change your Windows password, update the task (Task Scheduler > Day Report >
   Properties > OK, and re-enter the password).
 
-TEXT MESSAGE (SMS) ALERTS - Twilio
+PUSH ALERTS ON THE PHONE - ntfy (recommended; free, nothing to register)
+  Day Report posts every alert to a topic on https://ntfy.sh. Anyone subscribed to that topic in
+  the ntfy app gets a push. There is no account and no A2P/10DLC registration. The same alert
+  types, quiet hours and de-dup (dedup_hours) apply as for texts. The topic name is the only
+  "key": it is long and random, so keep it to people who should get the alerts.
+  What is pushed (title "Day Report <TYPE> mm/dd", message = the details):
+    error, pos_unreachable, missed_run, collision   priority HIGH
+    missing_day, success, already_running           priority default
+    A failed 11:55 PM tank grab (--grab-tanks, exit 6) is pushed as an error.
+  Setup (once) in C:\DayReport\dayreport.ini - every line starts at the LEFT EDGE, no spaces in
+  front (an indented line is read as part of the line above and the section is ignored):
+      [ntfy]
+      enabled = yes
+      server = https://ntfy.sh
+      topic = <the topic name>
+  Optional lines: alerts = error, missed_run   (default = all types, including success);
+                  urgent_alerts = missed_run   (priority 5, may ring through Do Not Disturb).
+  Test:  C:\DayReport\run_dayreport.bat --test-ntfy   (one push "Day Report TEST"; exit code 0 =
+  ntfy accepted it, 1 = could not send (see message), 2 = [ntfy] not set up).
+  To get the alerts on another phone: install the free "ntfy" app (Android / iPhone), tap +,
+  enter the topic name, leave the server as ntfy.sh, Subscribe. Allow notifications.
+  Texts (Twilio, below) still work and are optional: with no [recipient.*] section nothing about
+  Twilio runs and nothing about it is logged.
+
+TEXT MESSAGE (SMS) ALERTS - Twilio (optional; needs A2P 10DLC / toll-free registration)
   Status: built in, but NO recipients are set, so no texts are sent. Recipients will be added
   after the stakeholder questionnaire.
   Alert types:
