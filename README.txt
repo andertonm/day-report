@@ -74,7 +74,13 @@ IF SOMETHING LOOKS WRONG
       - never touches a Day sheet that holds anything other than the template (typed numbers etc.);
       - if the workbook is open in Excel, it is an error like any other write; close it and rerun.
     If the Passport files for that day turn up later, the normal run fills the sheet over the blank.
-    Note: a zero day counts in the month's AVERAGE formulas (Summary average daily gallons).
+    Closed days are left out of the Summary average-daily-fuel figures (B4:B7, which feed the
+    fuel-order numbers in D4:D6) and the average daily store/garage sales (B12, B16). The program
+    itself changes those formulas in the monthly workbook (and the template, the first time it can)
+    from AVERAGE(...) to SUM(...)/COUNTA(... of L1). Filled days have L1 = "mscode" and count;
+    closed days and days that have not happened yet have a blank L1 and do not. You do not need
+    to edit the template in Excel. The "Projected month" cell (B9 = B8*31) still multiplies the
+    open-day average by 31.
     Turn it off with  blank_day_from_template = no  in dayreport.ini.
     To place a blank sheet by hand (for example for a holiday before this feature existed):
         C:\DayReport\run_dayreport.bat --blank-day 2026-11-26

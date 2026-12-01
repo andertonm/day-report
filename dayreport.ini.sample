@@ -46,6 +46,8 @@ tank_csv_dir = C:\AEI Data\day_reports\tank_snapshots
 ; and there are no Passport files for a past day, copy the template onto that day's "Day N" sheet
 ; anyway (all sales 0, date in Q2) and log/text it as a missing day. Never touches a Day sheet that
 ; already holds data. If the files show up later, the normal fill replaces the blank sheet.
+; Those closed days are left out of the Summary average-daily-fuel cells (B4:B7 / D4:D6); the
+; program updates the formula in the monthly workbook itself.
 ; Backfill by hand:  run_dayreport.bat --blank-day 2026-11-26
 blank_day_from_template = yes
 ; More than this many missing days in a row looks like a POS problem, not a closed store -> no blank sheets

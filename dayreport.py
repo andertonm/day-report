@@ -13,6 +13,9 @@ What it does (same output as main.prg v03, without Excel):
        - appends the ISM item lines to dailysales.dbf (optional).
   3. A past business day with no Passport files at all (store closed, e.g. Thanksgiving) still
      gets its "Day N" sheet from the Template, with zero sales (blank_day_from_template).
+     Summary average-daily cells (B4:B7, B12, B16) are pointed at SUM/COUNTA so those closed
+     days are left out of the average (L1 is blank; a later real fill writes "mscode" and
+     the day counts again). The program applies this formula to the monthly workbook itself.
   4. Logs everything; exits non-zero on any error. Never shows a dialog.
 
 Only the "Day N" sheet XML is rewritten. Every other part of the .xlsm (all other sheets
@@ -257,6 +260,26 @@ def make_cell(ref, value, style=None):
     return c
 
 
+class Formula:
+    """A cell value that should be written as an Excel formula (no cached result)."""
+    def __init__(self, text):
+        self.text = text
+
+    def __eq__(self, other):
+        return isinstance(other, Formula) and other.text == self.text
+
+    def __repr__(self):
+        return "Formula(%r)" % self.text
+
+
+def make_formula_cell(ref, formula, style=None):
+    c = etree.Element(N + "c", r=ref)
+    if style:
+        c.set("s", style)
+    etree.SubElement(c, N + "f").text = formula
+    return c
+
+
 def build_day_sheet(day_xml, tmpl_xml, msm_rows, mcm_rows, extra=None):
     """Return new XML bytes for the Day sheet: Template A1:T150 pasted, then MSM at L1, MCM at T1."""
     day = etree.fromstring(day_xml)
@@ -414,7 +437,7 @@ def build_day_sheet(day_xml, tmpl_xml, msm_rows, mcm_rows, extra=None):
 
 def write_workbook(path, day_name, msm_rows=None, mcm_rows=None, days=None, cell_updates=None):
     """days: {day_name: (msm_rows|None, mcm_rows|None, extra|None)}; msm None = reset to Template.
-    cell_updates: {sheet_name: {ref: value}} plain values written into other sheets (opening inventory)."""
+    cell_updates: {sheet_name: {ref: value or Formula}} written into other sheets (opening inventory, Summary averages)."""
     if days is None and day_name:
         days = {day_name: (msm_rows, mcm_rows, None)}
     days = days or {}
@@ -604,7 +627,7 @@ COMBINED_SHEET = ("Tank 3 and 4", ("IR_Supreme", "IR_Supreme2"))
 
 
 def set_cells_xml(sheet_xml, cells):
-    """Write plain values into existing/new cells, keeping each cell's style and row order."""
+    """Write values or Formula(...) into existing/new cells, keeping each cell's style and row order."""
     root = etree.fromstring(sheet_xml)
     sd = root.find(N + "sheetData")
     for ref, value in cells.items():
@@ -615,7 +638,11 @@ def set_cells_xml(sheet_xml, cells):
             after = [x for x in sd.findall(N + "row") if int(x.get("r")) < r]
             (after[-1].addnext(row) if after else sd.insert(0, row))
         old = next((c for c in row.findall(N + "c") if c.get("r") == ref), None)
-        new = make_cell(ref, value, old.get("s") if old is not None else None)
+        style = old.get("s") if old is not None else None
+        if isinstance(value, Formula):
+            new = make_formula_cell(ref, value.text, style)
+        else:
+            new = make_cell(ref, value, style)
         if old is not None:
             old.addprevious(new); row.remove(old)
         else:
@@ -1405,7 +1432,8 @@ def process_date(cfg, d, files, args):
             os.makedirs(bdir, exist_ok=True)
             stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             shutil.copy2(wbpath, os.path.join(bdir, "%s.%s.bak" % (wbname, stamp)))
-            tmp = write_workbook(wbpath, day_name, msm, mcm)
+            tmp = write_workbook(wbpath, day_name, msm, mcm,
+                                 cell_updates=summary_average_cell_updates(wbpath) or None)
             try:
                 os.replace(tmp, wbpath)
             except PermissionError:
@@ -1542,6 +1570,113 @@ def zero_sales_blocks(cfg, d):
     return [], mcm, None
 
 
+# Summary average-daily-fuel cells (B4:B7 feed the "To Buy" figures in D4:D6). The original
+# AVERAGE('Day 1:Day 31'!B6) counts a closed day's 0 gallons and pulls the average down.
+# Closed (no-sales) Day sheets leave L1 blank; filled days have L1 = "mscode"; future days
+# are empty. SUM/COUNTA therefore averages only days that were filled from Passport. A later
+# real fill writes "mscode" in L1 and the day counts again. Same change for B12 / B16
+# (average daily store / garage sales).
+SUMMARY_AVERAGE_CELLS = {
+    "B4": "B6", "B5": "B7", "B6": "B8", "B7": "B9",
+    "B12": "H131", "B16": "H132",
+}
+
+
+def summary_average_formula(src):
+    return "SUM('Day 1:Day 31'!%s)/COUNTA('Day 1:Day 31'!L1)" % src
+
+
+def _norm_formula(f):
+    return re.sub(r"\s+", "", (f or "")).replace('"', "'").upper()
+
+
+def _is_old_day_average(have, src):
+    """True if have is AVERAGE('Day 1:Day 31'!B6) (any $ and spacing) for this source cell."""
+    col, row = re.match(r"^([A-Z]+)(\d+)$", src, re.I).groups()
+    # _norm_formula strips spaces, so 'Day 1:Day 31' becomes 'DAY1:DAY31'
+    pat = r"^AVERAGE\('DAY1:DAY31'!(?:\$)?%s(?:\$)?%s\)$" % (col.upper(), row)
+    return re.match(pat, _norm_formula(have)) is not None
+
+
+def summary_average_cell_updates(path):
+    """{Summary ref: Formula} for averages still using AVERAGE of Day 1:Day 31. {} if already current.
+    Leaves a cell alone if it is not a formula, or is some other custom formula."""
+    sheets = _read_sheets(path, ("Summary",))
+    if "Summary" not in sheets:
+        return {}
+    cells = sheets["Summary"]
+    out = {}
+    for ref, src in SUMMARY_AVERAGE_CELLS.items():
+        want = summary_average_formula(src)
+        col, r = split_ref(ref)
+        kind, have = cells.get((r, col), ("V", None))
+        if kind != "F" or not have:
+            if kind == "F" or have not in (None, ""):
+                log.warning("%s: Summary!%s is not the expected average formula - left alone",
+                            os.path.basename(path), ref)
+            continue
+        if _norm_formula(have) == _norm_formula(want):
+            continue
+        if not _is_old_day_average(have, src):
+            log.warning("%s: Summary!%s holds %s - left alone (not the standard Day 1:Day 31 average)",
+                        os.path.basename(path), ref, have)
+            continue
+        out[ref] = Formula(want)
+    return {"Summary": out} if out else {}
+
+
+def repair_summary_averages(cfg, wbpath, dry_run=False):
+    """Idempotent: point Summary average-daily cells at SUM/COUNTA so closed days are left out.
+    Returns True if the file was written. Locked workbook: warning, retry next run."""
+    if not wbpath or not os.path.exists(wbpath):
+        return False
+    upd = summary_average_cell_updates(wbpath)
+    if not upd:
+        return False
+    wbname = os.path.basename(wbpath)
+    desc = ", ".join(sorted(upd["Summary"]))
+    if dry_run:
+        log.info("[dry-run] would update %s Summary averages (%s) so closed days are left out", wbname, desc)
+        return False
+    bdir = os.path.join(os.path.dirname(os.path.abspath(wbpath)), "backups")
+    # The official template lives next to the monthly workbooks; use the same backups folder
+    # when we can, else a backups subfolder beside the file.
+    if cfg and cfg.get("day_report_dir"):
+        bdir = os.path.join(cfg["day_report_dir"], "backups")
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(wbpath, os.path.join(bdir, "%s.%s.bak" % (wbname, dt.datetime.now().strftime("%Y%m%d-%H%M%S"))))
+    tmp = write_workbook(wbpath, None, cell_updates=upd)
+    try:
+        os.replace(tmp, wbpath)
+    except PermissionError:
+        os.unlink(tmp)
+        log.warning("%s is open/locked - Summary averages not updated yet, will retry", wbname)
+        return False
+    log.info("%s: Summary averages updated so closed days are left out of the daily average: %s",
+             wbname, desc)
+    return True
+
+
+def repair_month_summary_averages(cfg, dry_run=False, today=None):
+    """Apply the Summary average formula to this month's and last month's workbooks, and the template."""
+    today = today or dt.date.today()
+    prev = today.replace(day=1) - dt.timedelta(days=1)
+    paths, seen = [], set()
+    for y, m in ((today.year, today.month), (prev.year, prev.month)):
+        p = os.path.join(cfg["day_report_dir"], "day report %s %d.xlsm" % (MONTHS[m - 1], y))
+        if os.path.exists(p):
+            paths.append(p)
+            seen.add(os.path.abspath(p))
+    tmpl = (cfg.get("template") or "").strip()
+    if tmpl and os.path.exists(tmpl) and os.path.abspath(tmpl) not in seen:
+        paths.append(tmpl)
+    for p in paths:
+        try:
+            repair_summary_averages(cfg, p, dry_run)
+        except Exception as e:
+            log.warning("%s: Summary average update skipped (%s)", os.path.basename(p), e)
+
+
 def place_blank_day(cfg, d, dry_run=False, why="no Passport files"):
     """Copy the Template onto Day N for a day without sales data. Returns 'placed', 'already',
     'refused' or 'dry-run'. Raises DayReportError if the workbook is locked."""
@@ -1579,7 +1714,8 @@ def place_blank_day(cfg, d, dry_run=False, why="no Passport files"):
                     "some Day sheet lookups may show #N/A", wbname, label)
     # L1 stays empty (not 'mscode'): marks the sheet as not filled from Passport, so real files
     # arriving later fill it normally instead of being treated as a collision.
-    tmp = write_workbook(wbpath, None, days={day_name: (msm, mcm, {"L1": None, "Q2": mmddyy})})
+    tmp = write_workbook(wbpath, None, days={day_name: (msm, mcm, {"L1": None, "Q2": mmddyy})},
+                         cell_updates=summary_average_cell_updates(wbpath) or None)
     try:
         os.replace(tmp, wbpath)
     except PermissionError:
@@ -2120,6 +2256,13 @@ def main(argv=None):
         except Exception as e:
             log.warning("tank stick fill skipped (%s)", e)
 
+    # Leave closed days out of Summary B4:B8 (and B12/B16). Runs even when no Passport files
+    # were processed, so a one-time copy of a new dayreport.py still fixes this month's workbook.
+    try:
+        repair_month_summary_averages(cfg, args.dry_run)
+    except Exception as e:
+        log.warning("Summary average update skipped (%s)", e)
+
     # Separate step: PDF reports from staff -> store printer. Independent of the XML work.
     if not args.no_fetch and cfg.getboolean("print_pdfs", False):
         try:
@@ -2230,6 +2373,11 @@ def run_blank_day_mode(cfg, dates, args, lock):
             newest = max(ok)
             if last and newest.isoformat() > last and newest == dt.date.fromisoformat(last) + dt.timedelta(days=1):
                 update_state(sp, last_data_date=newest.isoformat())
+        # Always try, even when every date was already a blank sheet.
+        try:
+            repair_month_summary_averages(cfg, args.dry_run)
+        except Exception as e:
+            log.warning("Summary average update skipped (%s)", e)
     finally:
         try:
             os.remove(lock)

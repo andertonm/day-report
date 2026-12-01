@@ -73,6 +73,18 @@ def cell(path, sheet, ref):
         return d.read_cell(z, d.sheet_paths(z)[sheet], ref, d.shared_strings(z))
 
 
+def formula(path, sheet, ref):
+    with zipfile.ZipFile(path) as z:
+        cells = d._sheet_cells(z, d.sheet_paths(z)[sheet], d.shared_strings(z))
+        col, r = d.split_ref(ref)
+        return cells.get((r, col))
+
+
+def vba_bin(path):
+    with zipfile.ZipFile(path) as z:
+        return z.read("xl/vbaProject.bin")
+
+
 def state(t):
     return d.load_state(os.path.join(t, "logs", "dayreport_state.json"))
 
@@ -91,11 +103,13 @@ def test_place_blank_unit():
     assert d.day_sheet_kind(p, "Day 25") == "empty"
     assert cell(p, "Day 26", "T2") == "1" and cell(p, "Day 26", "U2") == "NOT USED"   # fallback block
     assert cell(p, "Day 26", "T33") == "32"
-    # other sheets untouched byte-for-byte
+    # other sheets untouched byte-for-byte (Summary is updated so closed days drop out of B4:B8)
     with zipfile.ZipFile(TEMPLATE) as a, zipfile.ZipFile(p) as b:
         sa, sb = d.sheet_paths(a), d.sheet_paths(b)
-        for n in ("Summary", "IR_Regular", "Day 25", "Template"):
+        for n in ("IR_Regular", "Day 25", "Template"):
             assert a.read(sa[n]) == b.read(sb[n]), n
+        assert a.read("xl/vbaProject.bin") == b.read("xl/vbaProject.bin")
+    assert formula(p, "Summary", "B4") == ("F", d.summary_average_formula("B6"))
     assert d.place_blank_day(cfg, day) == "already"
     # a typed number on an otherwise blank sheet -> never overwritten
     d.place_blank_day(cfg, dt.date(2026, 11, 25))
@@ -245,6 +259,8 @@ def test_blank_day_command():
     assert rc == 0, logtxt
     p = wb(t, dt.date(2026, 11, 26))
     assert d.day_sheet_kind(p, "Day 26") == "blank" and cell(p, "Day 26", "Q2") == "112626"
+    assert formula(p, "Summary", "B4") == ("F", d.summary_average_formula("B6"))
+    assert formula(p, "Summary", "B12") == ("F", d.summary_average_formula("H131"))
     assert "no sales (--blank-day) - template day sheet copied" in logtxt
     assert state(t)["last_data_date"] == "2026-11-26"
     rc, _ = run(t, "--blank-day", "2026-11-26")              # again -> already there, ok
@@ -267,6 +283,97 @@ def test_blank_day_command():
     print("blank_day_command OK")
 
 
+def test_summary_average_repair():
+    t = env_dir()
+    cfg = cfg_of(t)
+    p = wb(t, dt.date(2026, 11, 1))
+    shutil.copy(TEMPLATE, p)
+    assert formula(p, "Summary", "B4")[0] == "F" and formula(p, "Summary", "B4")[1].upper().startswith("AVERAGE")
+    upd = d.summary_average_cell_updates(p)
+    assert set(upd["Summary"]) == {"B4", "B5", "B6", "B7", "B12", "B16"}
+
+    tmp = d.write_workbook(p, None, cell_updates={"Summary": {"B4": d.Formula("1+1")}})
+    os.replace(tmp, p)
+    upd = d.summary_average_cell_updates(p)
+    assert "B4" not in upd["Summary"] and "B5" in upd["Summary"]   # custom formula left alone
+
+    tmp = d.write_workbook(p, None, cell_updates={"Summary": {"B4": d.Formula("AVERAGE('Day 1:Day 31'!$B$6)")}})
+    os.replace(tmp, p)
+    before = vba_bin(p)
+    assert d.repair_summary_averages(cfg, p) is True
+    assert vba_bin(p) == before
+    for ref, src in (("B4", "B6"), ("B5", "B7"), ("B6", "B8"), ("B7", "B9"),
+                     ("B12", "H131"), ("B16", "H132")):
+        assert formula(p, "Summary", ref) == ("F", d.summary_average_formula(src)), ref
+    nback = len(os.listdir(os.path.join(t, "dr", "backups")))
+    assert d.repair_summary_averages(cfg, p) is False          # idempotent: no second write
+    assert len(os.listdir(os.path.join(t, "dr", "backups"))) == nback
+    print("summary_average_repair OK")
+
+
+def test_no_fetch_repairs_existing_workbook():
+    """What Mark will do: copy the new dayreport.py and run with the November workbook already there."""
+    t = env_dir()
+    p = wb(t, dt.date(2026, 11, 1))
+    shutil.copy(TEMPLATE, p)
+    rc, logtxt = run(t, "--no-fetch")
+    assert rc == 0, logtxt
+    assert formula(p, "Summary", "B4") == ("F", d.summary_average_formula("B6"))
+    assert "Summary averages updated so closed days are left out" in logtxt
+    tmpl = os.path.join(t, "dr", "day report template.xlsm")
+    assert formula(tmpl, "Summary", "B4") == ("F", d.summary_average_formula("B6"))
+    print("no_fetch_repairs_existing_workbook OK")
+
+
+def _soffice_xlsx(xlsm, outdir):
+    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    assert exe, "LibreOffice (soffice) is required for the average calculation test"
+    os.makedirs(outdir, exist_ok=True)
+    r = subprocess.run([exe, "--headless", "--convert-to", "xlsx", "--outdir", outdir, xlsm],
+                       capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, r.stderr or r.stdout
+    name = os.path.splitext(os.path.basename(xlsm))[0] + ".xlsx"
+    return os.path.join(outdir, name)
+
+
+def test_summary_average_excludes_closed_days():
+    """Closed day (L1 blank, gallons 0) is left out of B4; a later fill counts it; empty days ignored."""
+    import openpyxl
+    t = env_dir()
+    cfg = cfg_of(t)
+    p = wb(t, dt.date(2026, 11, 1))
+    shutil.copy(TEMPLATE, p)
+    # Day 1 and Day 2 filled (L1=mscode); Day 3 closed (L1 blank, B6=0); the rest empty.
+    tmp = d.write_workbook(p, None, cell_updates={
+        "Day 1": {"L1": "mscode", "B6": 100},
+        "Day 2": {"L1": "mscode", "B6": 50},
+        "Day 3": {"B6": 0},
+    })
+    os.replace(tmp, p)
+    old_xlsx = _soffice_xlsx(p, os.path.join(t, "calc_old"))
+    old_b4 = openpyxl.load_workbook(old_xlsx, data_only=True)["Summary"]["B4"].value
+    # Old AVERAGE counts the closed day's 0: (100+50+0)/3 = 50
+    assert abs(float(old_b4) - 50) < 1e-9, old_b4
+
+    assert d.repair_summary_averages(cfg, p) is True
+    new_xlsx = _soffice_xlsx(p, os.path.join(t, "calc_new"))
+    new_b4 = openpyxl.load_workbook(new_xlsx, data_only=True)["Summary"]["B4"].value
+    # SUM/COUNTA leaves the closed day out: (100+50)/2 = 75
+    assert abs(float(new_b4) - 75) < 1e-9, new_b4
+    # fuel-order cell D4 = B4*$D$3+200, D3 is 1 in the template
+    new_d4 = openpyxl.load_workbook(new_xlsx, data_only=True)["Summary"]["D4"].value
+    assert abs(float(new_d4) - 275) < 1e-9, new_d4
+
+    # A later Passport fill writes L1="mscode"; even 0 gallons that day must count.
+    tmp = d.write_workbook(p, None, cell_updates={"Day 3": {"L1": "mscode", "B6": 0}})
+    os.replace(tmp, p)
+    filled_xlsx = _soffice_xlsx(p, os.path.join(t, "calc_filled"))
+    filled_b4 = openpyxl.load_workbook(filled_xlsx, data_only=True)["Summary"]["B4"].value
+    assert abs(float(filled_b4) - 50) < 1e-9, filled_b4
+    print("summary_average_excludes_closed_days OK  (before AVERAGE=%.0f, after SUM/COUNTA=%.0f)"
+          % (old_b4, new_b4))
+
+
 if __name__ == "__main__":
     test_place_blank_unit()
     test_candidates()
@@ -275,4 +382,7 @@ if __name__ == "__main__":
     test_no_blank_when_pos_down_or_disabled_or_no_fetch()
     test_locked_files_not_called_missing()
     test_blank_day_command()
+    test_summary_average_repair()
+    test_no_fetch_repairs_existing_workbook()
+    test_summary_average_excludes_closed_days()
     print("ALL BLANK DAY TESTS PASSED")
